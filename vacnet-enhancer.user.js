@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         VACNet Review Enhancer
-// @namespace    https://counerstri.ke
-// @version      0.9.0
-// @description  full vod seeking, keyboard controls, verdict presets, fullscreen labelling, scrub previews, no-reload advance, settings and history for the CS2 VACNet labelling portal
+// @namespace    https://counterstri.ke
+// @version      2.0.1
+// @description  full vod seeking, keyboard controls, verdict presets, fullscreen labelling, scrub previews, no-reload advance, settings and history for the CS2 VACNet labelling portal, clips and full-match tasks
 // @author       killa
 // @homepageURL  https://github.com/KillaBoi/VACNet-Labeling-Portal-Helper
 // @updateURL    https://raw.githubusercontent.com/KillaBoi/VACNet-Labeling-Portal-Helper/main/vacnet-enhancer.user.js
@@ -120,9 +120,9 @@
 		taskInput:   { s: '#submitverdictform input[name="verdict_task"]', note: 'task id' },
 		verdicts:    { s: '.verdicts-container', req: true, note: 'preset row is inserted before this' },
 		verdictBtn:  { s: '.verdictbutton', note: 'per question yes / unsure / no, relabelled by the script' },
-		submitBtn:   { s: '#submitVerdictButton', note: 'recreated on every mode change, never cache the node' },
-		status:      { s: '#statustext', note: 'the submitting pill, normally cleared by the page reload' },
-		clipCount:   { s: '.PageHeader .ClipCount', note: 'lifetime counter, refreshed on an in place swap' },
+		submitBtn:   { s: '#submitVerdictButton', tr: true, note: 'proceed on a clip, confirm on both; absent while labelling a match' },
+		status:      { s: '#submithint, #statustext', note: 'the submitting pill, normally cleared by the page reload' },
+		clipCount:   { s: '.panel-clipcount, .PageHeader .ClipCount', note: 'lifetime counter, refreshed on an in place swap' },
 		backBtn:     { s: '#backbutton', tr: true, note: 'confirm step only, which is how we know which step we are on' },
 		details:     { s: '#detailsModalContent', note: 'the modal the portal itself can never open' },
 		detailCells: { s: '#detailsModalContent .detailstable td', note: 'key / value pairs for app and match id' },
@@ -131,17 +131,62 @@
 		logout:      { s: '.PageHeader .right a[href*="logout"]', note: 'account row, also carries the reviewer name' },
 		progress:    { s: '.vjs-progress-holder', note: 'native seek bar, takes the clip and history bands' },
 		footer:      { s: '.footer-container', note: 'fixed footer, hidden by the wide layout' },
+		layout:      { s: '.review-layout', req: true, note: 'the grid; we feed the bar height into its own player width sum' },
+		questionBlocks: { s: '.verdictbuttons[id^="verdictbuttons_"]', req: true, note: 'one per question, the id tail names it' },
+		typeFlag:    { s: '#video.vjs-metamodel', tr: true, note: 'present only on a full-match task' },
+		tickInput:   { s: '#form_verdict_tick', tr: true, note: 'match only, the moment mark cheating was chosen' },
+		lockHint:    { s: '.verdict-lock-hint', tr: true, note: 'match only, hidden because we unlock the verdicts' },
+		watchedBar:  { s: '.vjs-watched-progress', tr: true, note: 'match only, the portal watch frontier, hidden with the lock' },
+		marker:      { s: '.vjs-cheating-marker', tr: true, note: 'match only, where mark cheating was chosen' },
+		startMsg:    { s: '.vjs-start-message', tr: true, note: 'match only, the press play card' },
 	};
 	const S = (k, root) => $(SEL[k].s, root);
 	const SS = (k, root) => $$(SEL[k].s, root);
+	// the page's own functions are hooks too: unlocking a match task replaces one
+	// and calls two others, so a rename there breaks us as surely as a selector
+	const PAGE_FNS = {
+		SetModeLabeling:      'reset to labelling after an in place swap',
+		CancelVerdict:        'match only, backing out of the confirm step',
+		UpdateVerdictButtons: 'match only, replaced so every verdict is selectable',
+		GetVideoTick:         'match only, rebound on an in place swap',
+		ReportBadClip:        'the bad clip button',
+	};
 	function probe(root) {
-		return Object.keys(SEL).map(k => ({
+		const sels = Object.keys(SEL).map(k => ({
 			key: k, sel: SEL[k].s, note: SEL[k].note,
 			req: SEL[k].req === true, tr: SEL[k].tr === true,
 			found: !!$(SEL[k].s, root),
 		}));
+		if (root) return sels; // a fetched document has no window of its own
+		const fns = Object.keys(PAGE_FNS).map(k => ({
+			key: k, sel: k + '()', note: PAGE_FNS[k],
+			req: false, tr: !isMatch() && k !== 'SetModeLabeling' && k !== 'ReportBadClip',
+			found: typeof window[k] === 'function',
+		}));
+		// not a window property, so it can only be probed by trying to read it
+		let frontier = false;
+		try { frontier = typeof furthestWatched !== 'undefined'; } catch (e) {} // eslint-disable-line no-undef
+		fns.push({
+			key: 'furthestWatched', sel: 'furthestWatched', note: 'match only, the watch frontier we lift to unlock seeking',
+			req: false, tr: !isMatch(), found: frontier,
+		});
+		return sels.concat(fns);
 	}
-	const QUESTIONS = ['aimassist', 'wallhack', 'autobhop', 'bot'];
+	// the portal serves two kinds of task from one template: a short clip with four
+	// questions, and a full match of highlights with one. everything that differs
+	// is read off the page rather than assumed, so a third kind degrades instead of
+	// breaking.
+	function taskTypeOf(root) { return $('#video.vjs-metamodel', root) || $('#verdictbuttons_cheating', root) ? 'match' : 'clip'; }
+	const CLIP_QUESTIONS = ['aimassist', 'wallhack', 'autobhop', 'bot'];
+	function questionsFrom(root) {
+		const qs = $$('.verdictbuttons[id^="verdictbuttons_"]', root)
+			.map(el => el.id.slice('verdictbuttons_'.length))
+			.filter(Boolean);
+		return qs.length ? qs : CLIP_QUESTIONS.slice();
+	}
+	let taskType = 'clip';
+	let QUESTIONS = CLIP_QUESTIONS.slice();
+	const isMatch = () => taskType === 'match';
 	const LS_HISTORY = 'vneHistory';
 	const LS_SHARED = 'vneShared';
 	const LS_NAME = 'vneName';
@@ -149,7 +194,7 @@
 	const LS_CLIPLOCK = 'vneClipLock';
 	const LS_NAMELOCK = 'vneNameLock';
 	const LS_MORE = 'vneMore';
-	const VERSION = (typeof GM_info !== 'undefined' && GM_info.script?.version) || '0.9.0'; // fallback in sync with @version
+	const VERSION = (typeof GM_info !== 'undefined' && GM_info.script?.version) || '1.0.0'; // fallback in sync with @version
 	const UPDATE_RAW = 'https://raw.githubusercontent.com/KillaBoi/VACNet-Labeling-Portal-Helper/main/vacnet-enhancer.user.js';
 	const UPDATE_PAGE = 'https://github.com/KillaBoi/VACNet-Labeling-Portal-Helper';
 
@@ -180,6 +225,7 @@
 	let vid = null;             // raw <video>
 	let clip = { start: 0, end: 0, event: 0, vodUrl: '', ok: false };
 	let task = { id: null, viewUrl: null, app: null, matchId: null };
+	let tickConst = null;       // match only, { base, event, tps } for the verdict tick
 	let clipLoop = false;
 	let clipLock = lsGet(LS_CLIPLOCK, false); // persists across clips, confines playback to clip bounds
 	let nameLocked = lsGet(LS_NAMELOCK, false); // reviewer name pinned visible, persists across clips
@@ -224,6 +270,12 @@
 				// mistaken for having played the distance
 				last = t;
 			},
+			// ends the current run of playback, so the next sample starts a fresh
+			// one and nothing is filled in across the gap. the size of the gap
+			// cannot decide this on its own: a two second skip and two seconds of
+			// 4x playback look identical from here, which is exactly how skipping
+			// forward used to paint the clip as watched.
+			breakRun() { last = null; },
 			fraction() { return seen.filter(Boolean).length / bins; },
 			watchedAt(t) { return span > 0 && t >= start && t <= end && seen[idx(t)] === true; },
 		};
@@ -233,8 +285,17 @@
 	// the portal re-serves the same moment under a new task id, so a task id is
 	// no good as an identity. vod + event is stable across re-serves, and it is
 	// what separates "this exact clip again" from "same match, another moment".
-	function clipKey() { return vodId() + ':' + (clip.event || 0).toFixed(3); }
-	function entryKey(h) { return h.key || ((h.vod || '') + ':' + (+h.event || 0).toFixed(3)); }
+	// a full match has no event moment, so its identity is the vod alone. the task
+	// is the whole replay, and the portal cannot re-serve a different moment of it.
+	function clipKey() { return vodId() + ':' + (hasEvent() ? clip.event.toFixed(3) : 'match'); }
+	function entryKey(h) {
+		if (h.key) return h.key;
+		const ev = (h.type === 'match' || h.event === null || h.event === undefined) ? 'match' : (+h.event || 0).toFixed(3);
+		return (h.vod || '') + ':' + ev;
+	}
+	// a clip is flagged at a moment; a match is not. everything that points at one
+	// (the red ticks, v, b, slow-mo, the coverage guard) is off when there is none.
+	function hasEvent() { return clip.ok && typeof clip.event === 'number' && isFinite(clip.event); }
 
 	// ---------------- init ----------------
 	if (document.readyState === 'loading') {
@@ -247,6 +308,8 @@
 		if (booted) return; // one manager firing both document-start and DOMContentLoaded would double every panel
 		if (!S('player') || !S('form')) return; // not the review page
 		booted = true;
+		taskType = taskTypeOf(document);
+		QUESTIONS = questionsFrom(document);
 		parseClipMeta();
 		parseTaskMeta();
 		coverage = makeCoverage(clip.start, clip.end);
@@ -266,19 +329,40 @@
 	function parseClipFrom(root) {
 		for (const sc of $$('script:not([src])', root)) {
 			const t = sc.textContent;
-			const m1 = t.match(/const startTime = ([\d.]+)/);
+			const m1 = t.match(/const startTime = (-?[\d.]+)/);
 			if (!m1) continue;
-			const m2 = t.match(/startTime \+ ([\d.]+)/);
-			const m3 = t.match(/const eventTime = ([\d.]+)/);
+			const m2 = t.match(/startTime \+ (-?[\d.]+)/);
+			// a full match writes -1 here: there is no flagged moment, the whole
+			// replay is the task. the sign has to be matched or it reads as 1.
+			const m3 = t.match(/const eventTime = (-?[\d.]+)/);
 			const start = parseFloat(m1[1]);
 			if (!isFinite(start)) continue;
+			const ev = m3 ? parseFloat(m3[1]) : start;
 			return {
 				start,
 				end: m2 ? start + parseFloat(m2[1]) : start + 12,
-				event: m3 ? parseFloat(m3[1]) : start,
+				event: (isFinite(ev) && ev >= 0) ? ev : null,
 				vodUrl: vodUrlFrom(root),
 				ok: true,
 			};
+		}
+		return null;
+	}
+
+	// a match records the moment of the verdict as a game tick, derived from three
+	// constants baked into the page it was served with. an in place swap has to
+	// carry the new ones over or the tick would be measured from the old task.
+	function parseTickFrom(root) {
+		for (const sc of $$('script:not([src])', root)) {
+			const t = sc.textContent;
+			const base = t.match(/return (-?[\d.]+) \+ \( secondsFromEvent/);
+			if (!base) continue;
+			const ev = t.match(/eventTimeInFullVideo = (-?[\d.]+)/);
+			const tps = t.match(/ticksPerSecond = (-?[\d.]+)/);
+			if (!ev || !tps) continue;
+			const o = { base: parseFloat(base[1]), event: parseFloat(ev[1]), tps: parseFloat(tps[1]) };
+			if (!isFinite(o.base) || !isFinite(o.event) || !isFinite(o.tps) || o.tps === 0) continue;
+			return o;
 		}
 		return null;
 	}
@@ -306,6 +390,43 @@
 
 	function parseTaskMeta() { task = parseTaskFrom(document); }
 
+	// ---------------- match unlock ----------------
+	// a full-match task ships its own restrictions, all of them client side: you
+	// cannot seek past what you have played, and two of the three verdicts stay
+	// disabled until you reach the end. that is the opposite of the point of this
+	// script, which exists so a reviewer can go straight to the second where the
+	// evidence is. both are undone here.
+	//
+	// nothing about the verdict itself is touched: the portal still pauses on a
+	// selection, still records the tick, still makes you confirm. only the gates
+	// in front of those are removed.
+	function unlockMatch() {
+		if (!isMatch()) return;
+		try {
+			// the watch frontier is a bare `let` in one of valve's script blocks, so
+			// it is not a window property, but it is a global binding this script
+			// shares and can assign straight through. past it: the seeking handler
+			// stops snapping back, timeupdate stops pausing, vjs-play-locked never
+			// engages, the page's own arrow keys stop clamping, and BIsMatchWatched
+			// reads true. strict mode throws if valve ever renames it, hence the
+			// catch; the hook list in settings reports it either way.
+			furthestWatched = Infinity; // eslint-disable-line no-undef
+		} catch (e) { console.warn('[vne] could not lift the watch frontier', e); }
+		// the availability rule runs on three player events holding a direct
+		// reference, so the listener goes before the name is replaced
+		const orig = window.UpdateVerdictButtons;
+		if (typeof orig === 'function') {
+			try { player?.off(['loadedmetadata', 'play', 'timeupdate'], orig); } catch (e) {}
+			window.UpdateVerdictButtons = function () {
+				const panel = $('.verdict-column');
+				if (!panel) return;
+				const confirming = panel.classList.contains('confirming');
+				for (const i of $$('.verdictbutton input', panel)) i.disabled = confirming;
+			};
+			window.UpdateVerdictButtons();
+		}
+	}
+
 	function waitForPlayer() {
 		if (window.videojs && window.videojs.getPlayer && window.videojs.getPlayer('video')) {
 			player = window.videojs.getPlayer('video');
@@ -315,11 +436,14 @@
 		if (!player) return void setTimeout(waitForPlayer, 100);
 		player.ready(() => {
 			vid = $('#video video') || $('video');
+			if (isMatch()) { tickConst = parseTickFrom(document); unlockMatch(); }
 			buildUI();
 			hookKeys();
 			hookSubmit();
 			hookGuard();
-			if (!clampBlocked) console.warn('[vne] clamp interval was not intercepted, use the nuke button');
+			// a match task has no clamp interval to intercept; it gates playback a
+			// different way, which unlockMatch has already dealt with
+			if (!clampBlocked && !isMatch()) console.warn('[vne] clamp interval was not intercepted, use the nuke button');
 		});
 	}
 
@@ -411,6 +535,10 @@
 		hookRelabel();
 		hookCensorName();
 		player.on('timeupdate', renderTick);
+		// a seek is the one thing that must not count as having watched the
+		// distance it covered. coverage is replaced on an in place swap, so the
+		// live one is looked up when the event fires rather than captured here.
+		player.on('seeking', () => coverage.breakRun());
 		origSetInterval(renderTick, 250); // catch paused-state seeks
 		checkUpdate();
 	}
@@ -503,18 +631,37 @@
 			--vne-z-badge: 100000;
 		}
 
-		/* layout: video left, verdicts right */
-		@media (min-width: 1400px) {
-			.flex-row-wrap { flex: 1 1 auto; width: auto !important; max-width: none !important; margin: 0 !important; flex-wrap: nowrap !important; align-items: flex-start !important; gap: 12px; justify-content: center; }
-			.video-column { flex: 0 0 auto !important; width: min(100% - 620px, (100vh - 200px) * 16 / 9) !important; max-width: none !important; }
-			.verdict-column { width: 600px !important; min-width: 600px; max-width: 600px; position: sticky; top: 8px; }
-			.verdicts-container { height: auto !important; min-height: 0 !important; }
-			.footer-container { display: none !important; } /* overlaps bar, bad clip button replaces it */
+		/* layout.
+		   the portal already does video-left / verdicts-right, as a grid whose
+		   column width it works out itself:
+		     --player-w: min(100cqw - panel - gap, (100cqh - controls) * ratio)
+		   so rather than fight that with our own media query, we join the sum. the
+		   bar's real height goes into --vne-bar-h (written by a ResizeObserver,
+		   because the button row wraps at narrow widths) and comes straight off
+		   the height the player is allowed. the page then still fits exactly, with
+		   the bar in the space the player gave up. */
+		.review-layout {
+			--vne-bar-h: 0px;
+			--player-w: min(100cqw - var(--panel-w) - var(--space-l), (100cqh - var(--controls-h) - var(--vne-bar-h)) * var(--video-ratio));
 		}
-		.videocontainer .video-js, .videocontainer video#video, #video { width: 100% !important; height: auto !important; aspect-ratio: 16 / 9; }
-		.videocontainer { width: 100% !important; }
+		#vne-bar { width: var(--player-w); box-sizing: border-box; border-radius: 0 0 var(--shape-m, 12px) var(--shape-m, 12px); }
+		/* the verdict panel was sized to its own content and scrolled inside
+		   itself, so it sat as a short box on a match and grew a scrollbar on a
+		   clip while the row beside it had space going spare. the player track is
+		   a fixed length worked out above, so a 1fr panel only ever takes slack
+		   the video did not want: measured identical player size at every window
+		   size tried. the cap stops it becoming a billboard on a short window,
+		   and the full row height means the bottom of the panel is the bottom of
+		   the page. */
+		.review-layout { grid-template-columns: var(--player-w) minmax(var(--panel-w), 1fr); }
+		.verdict-column { align-self: stretch; justify-self: start; width: 100%; max-width: 720px; scrollbar-width: none; }
+		.verdict-column::-webkit-scrollbar { width: 0; height: 0; display: none; }
+		.footer-container { display: none !important; } /* the bar carries bad clip, and it would eat the space the bar needs */
+		/* the watch frontier and the verdict lock are gone, so neither readout
+		   should still be on screen claiming otherwise */
+		.vjs-watched-progress, .verdict-lock-hint { display: none !important; }
 
-		#vne-bar { background: #15181d; border: 1px solid #2a2f38; border-top: none; padding: 6px 10px 8px; font: 12px/1.4 "Motiva Sans", Arial, sans-serif; color: #c8cdd4; user-select: none; }
+		#vne-bar { background: #15181d; border: 1px solid #2a2f38; border-top: none; padding: 6px 10px 8px; font: 12px/1.4 "Noto Sans", "Noto Sans", "Motiva Sans", Arial, sans-serif; color: #c8cdd4; user-select: none; }
 		#vne-clipbar { position: relative; height: 14px; background: #262b33; border-radius: 3px; cursor: pointer; margin-bottom: 6px; }
 		#vne-clipbar-fill { position: absolute; top: 0; left: 0; height: 100%; background: #e8a33d55; border-radius: 3px; pointer-events: none; }
 		#vne-clipbar-head { position: absolute; top: -2px; width: 3px; height: 18px; background: #e8a33d; border-radius: 2px; pointer-events: none; }
@@ -553,7 +700,7 @@
 		#vne-more { display: inline-flex; align-items: center; gap: 6px; }
 		#vne-lock-wrap { display: inline-flex; align-items: center; gap: 4px; color: #c8cdd4; cursor: pointer; user-select: none; font-size: 12px; }
 		#vne-lock-wrap input { accent-color: #e8a33d; cursor: pointer; margin: 0; }
-		#vne-outclip { display: none; position: absolute; top: 0; left: 0; right: 0; z-index: var(--vne-z-banner); border: 0; width: 100%; background: #e8a33dd9; color: #15181d; font: 700 13px/1 "Motiva Sans", Arial, sans-serif; text-align: center; padding: 6px 0; cursor: pointer; user-select: none; }
+		#vne-outclip { display: none; position: absolute; top: 0; left: 0; right: 0; z-index: var(--vne-z-banner); border: 0; width: 100%; background: #e8a33dd9; color: #15181d; font: 700 13px/1 "Noto Sans", "Motiva Sans", Arial, sans-serif; text-align: center; padding: 6px 0; cursor: pointer; user-select: none; }
 		#vne-outclip.vne-show { display: block; }
 		#vne-ver { position: fixed; right: 8px; bottom: 6px; z-index: var(--vne-z-badge); font: 11px/1 monospace; color: #7d8694; text-decoration: none; user-select: none; }
 		#vne-ver:hover { color: #8a919c; }
@@ -569,9 +716,6 @@
 		.vne-tick.vne-hist { background: #4caf50; }
 
 		/* presets */
-		/* space the whole button row off the questions box; on the container so back + confirm stay aligned */
-		#submitbuttons { margin-top: 26px !important; }
-
 		#vne-presets { display: flex; gap: 8px; margin: 0 0 10px; }
 		#vne-presets .vne-btn { flex: 1; text-align: center; font-weight: 700; padding: 6px 0; }
 		#vne-preset-legit { background: #2e7d32; border-color: #2e7d32; color: #eaffea; }
@@ -610,7 +754,7 @@
 		.vne-name.vne-locked:hover .vne-name-lock { color: #f2bb63; }
 
 		/* history */
-		#vne-history { margin-top: 10px; font: 11px/1.5 "Motiva Sans", Arial, sans-serif; color: #8a919c; }
+		#vne-history { margin-top: 10px; font: 11px/1.5 "Noto Sans", "Motiva Sans", Arial, sans-serif; color: #8a919c; }
 		#vne-history h4 { margin: 0 0 4px; font-size: 12px; color: #e8a33d; }
 		#vne-history h4.vne-h4-sub { margin-top: 10px; color: #8a919c; }
 		#vne-history .vne-hnote { color: #7d8694; margin-bottom: 2px; }
@@ -623,7 +767,7 @@
 		#vne-history .vne-hlabels.vne-guilty { color: #ff5252; }
 
 		/* archive overlay */
-		#vne-arch { display: none; position: fixed; inset: 0; z-index: var(--vne-z-dialog); background: #0f1216f2; overflow-y: auto; padding: 24px 40px; font: 13px/1.5 "Motiva Sans", Arial, sans-serif; color: #c8cdd4; }
+		#vne-arch { display: none; position: fixed; inset: 0; z-index: var(--vne-z-dialog); background: #0f1216f2; overflow-y: auto; padding: 24px 40px; font: 13px/1.5 "Noto Sans", "Motiva Sans", Arial, sans-serif; color: #c8cdd4; }
 		#vne-arch.vne-show { display: block; }
 		#vne-arch, #vne-set { overscroll-behavior: contain; }
 		#vne-arch-top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
@@ -650,19 +794,19 @@
 		.vne-btn.vne-filter-on { background: #e8a33d; color: #15181d; border-color: #e8a33d; }
 
 		/* covers the player while the next clip is fetched and swapped in */
-		#vne-loading { display: none; position: absolute; inset: 0; z-index: var(--vne-z-loading); align-items: center; justify-content: center; gap: 10px; background: #0f1216cc; color: #c8cdd4; font: 600 14px/1 "Motiva Sans", Arial, sans-serif; user-select: none; }
+		#vne-loading { display: none; position: absolute; inset: 0; z-index: var(--vne-z-loading); align-items: center; justify-content: center; gap: 10px; background: #0f1216cc; color: #c8cdd4; font: 600 14px/1 "Noto Sans", "Motiva Sans", Arial, sans-serif; user-select: none; }
 		#vne-loading.vne-show { display: flex; }
 		.vne-spin { width: 16px; height: 16px; border: 2px solid #343b46; border-top-color: #e8a33d; border-radius: 50%; animation: vne-spin .7s linear infinite; }
 		@keyframes vne-spin { to { transform: rotate(360deg); } }
 		/* scrub preview */
-		#vne-thumb { display: none; position: absolute; bottom: 44px; z-index: var(--vne-z-preview); transform: translateX(-50%); background: #0f1216e6; border: 1px solid #343b46; border-radius: 4px; padding: 3px; pointer-events: none; }
+		#vne-thumb { display: none; position: absolute; bottom: calc(var(--controls-h, 44px) + 8px); z-index: var(--vne-z-preview); transform: translateX(-50%); background: #0f1216e6; border: 1px solid #343b46; border-radius: 4px; padding: 3px; pointer-events: none; }
 		#vne-thumb.vne-show { display: block; }
 		#vne-thumb-img { width: 160px; height: 90px; background: #000; border-radius: 2px; overflow: hidden; }
 		#vne-thumb-img canvas { display: block; width: 160px; height: 90px; }
 		#vne-thumb-time { text-align: center; font: 11px/1.5 monospace; color: #c8cdd4; }
 
 		/* fullscreen verdict hud */
-		#vne-hud { display: none; position: absolute; right: 16px; bottom: 70px; z-index: var(--vne-z-hud); background: #0f1216d9; border: 1px solid #343b46; border-radius: 6px; padding: 10px 12px; font: 13px/1.4 "Motiva Sans", Arial, sans-serif; color: #c8cdd4; user-select: none; }
+		#vne-hud { display: none; position: absolute; right: 16px; bottom: calc(var(--controls-h, 54px) + 16px); z-index: var(--vne-z-hud); background: #0f1216d9; border: 1px solid #343b46; border-radius: 6px; padding: 10px 12px; font: 13px/1.4 "Noto Sans", "Motiva Sans", Arial, sans-serif; color: #c8cdd4; user-select: none; }
 		.video-js.vjs-fullscreen #vne-hud.vne-show { display: block; }
 		.vne-hud-row { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; }
 		.vne-hud-q { width: 88px; color: #8a919c; }
@@ -675,7 +819,7 @@
 		.vne-hud-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
 
 		/* settings overlay */
-		#vne-set { display: none; position: fixed; inset: 0; z-index: var(--vne-z-dialog); background: #0f1216d9; overflow-y: auto; font: 13px/1.5 "Motiva Sans", Arial, sans-serif; color: #c8cdd4; }
+		#vne-set { display: none; position: fixed; inset: 0; z-index: var(--vne-z-dialog); background: #0f1216d9; overflow-y: auto; font: 13px/1.5 "Noto Sans", "Motiva Sans", Arial, sans-serif; color: #c8cdd4; }
 		#vne-set.vne-show { display: block; }
 		#vne-set-box { max-width: 620px; margin: 40px auto; background: #15181d; border: 1px solid #343b46; border-radius: 6px; padding: 16px 22px 22px; }
 		#vne-set-top { display: flex; align-items: center; margin-bottom: 6px; }
@@ -702,7 +846,6 @@
 		#vne-keymap.vne-show { display: block; }
 		#vne-keymap b { color: #e8a33d; }
 
-		.top-section { display: none !important; }
 		`;
 		const st = document.createElement('style');
 		st.textContent = css;
@@ -718,7 +861,7 @@
 				<div id="vne-clipbar-fill"></div>
 				<div id="vne-clipbar-event"></div>
 				<div id="vne-clipbar-head"></div>
-				<span class="vne-label">CLIP</span>
+				<span class="vne-label" id="vne-clipbar-label">CLIP</span>
 			</div>
 			<div id="vne-row">
 				<button class="vne-btn" id="vne-play" title="space / k" aria-label="play or pause">▶</button>
@@ -743,11 +886,31 @@
 				<span id="vne-task">${taskHtml()}</span>
 				<span id="vne-time"></span>
 			</div>`;
-		$('.videocontainer').appendChild(bar);
+		// beside the player, not inside it: .videocontainer is sized to the picture
+		// plus the control bar now, so anything appended to it overlaps the video
+		const host = S('container');
+		host.parentNode.insertBefore(bar, host.nextSibling);
+		// the layout gives the player whatever height is left once the bar has had
+		// its share, so the bar's real height has to go back into the grid. it
+		// changes when the extra-buttons group opens or the row wraps.
+		const layout = S('layout');
+		if (layout) {
+			const pushHeight = () => {
+				const h = bar.offsetHeight;
+				if (h && layout.style.getPropertyValue('--vne-bar-h') !== h + 'px') layout.style.setProperty('--vne-bar-h', h + 'px');
+			};
+			requestAnimationFrame(pushHeight);
+			if (window.ResizeObserver) new ResizeObserver(pushHeight).observe(bar);
+		}
 
 		ui.play = $('#vne-play'); ui.rate = $('#vne-rate'); ui.loop = $('#vne-loop');
 		ui.time = $('#vne-time'); ui.clipbar = $('#vne-clipbar');
 		ui.clipFill = $('#vne-clipbar-fill'); ui.clipHead = $('#vne-clipbar-head'); ui.clipEvent = $('#vne-clipbar-event');
+		ui.clipLabel = $('#vne-clipbar-label');
+		if (isMatch()) {
+			ui.clipLabel.textContent = 'MATCH';
+			ui.clipbar.title = 'the whole match, click to seek';
+		}
 
 		ui.play.onclick = togglePlay;
 		$('#vne-fb').onclick = () => frameStep(-1);
@@ -756,7 +919,7 @@
 		ui.rate.onchange = () => { setRate(parseFloat(ui.rate.value)); ui.rate.blur(); };
 		renderRateSelect();
 		$('#vne-clipstart').onclick = () => { endSlowmo(); seekTo(clip.start); };
-		$('#vne-event').onclick = () => { endSlowmo(); seekTo(clip.event - 2); }; // land just before the moment
+		$('#vne-event').onclick = () => { if (!hasEvent()) return; endSlowmo(); seekTo(clip.event - 2); }; // land just before the moment
 		$('#vne-slowmo').onclick = slowmoEvent;
 		$('#vne-runup').onclick = ev => seekContext(ev.shiftKey ? CFG.contextFar : CFG.contextNear);
 		ui.loop.onclick = toggleLoop;
@@ -778,7 +941,9 @@
 		$('#vne-hist-btn').onclick = toggleArchive;
 		bindMatchCopy();
 
-		if (!clampBlocked) {
+		// only a clip task has a clamp interval to miss; a match gates playback a
+		// different way and unlockMatch has already undone it
+		if (!clampBlocked && !isMatch()) {
 			const nuke = document.createElement('button');
 			nuke.className = 'vne-btn'; nuke.id = 'vne-nuke';
 			nuke.textContent = 'clamp active! nuke';
@@ -836,10 +1001,12 @@
 		band.style.width = ((clip.end - clip.start) / dur * 100) + '%';
 		holder.appendChild(band);
 
-		const tick = document.createElement('div');
-		tick.className = 'vne-tick';
-		tick.style.left = (clip.event / dur * 100) + '%';
-		holder.appendChild(tick);
+		if (hasEvent()) {
+			const tick = document.createElement('div');
+			tick.className = 'vne-tick';
+			tick.style.left = (clip.event / dur * 100) + '%';
+			holder.appendChild(tick);
+		}
 
 		// green bands ours, blue bands imported mates
 		const vodKey = vodId();
@@ -875,7 +1042,7 @@
 		$('#vne-preset-wh').onclick = () => applyPreset('WH');
 		$('#vne-preset-rage').onclick = () => applyPreset('RAGE');
 		const reset = $('#vne-preset-reset');
-		reset.onclick = () => QUESTIONS.forEach(q => setVerdict(q, 'skip'));
+		reset.onclick = clearVerdicts;
 		// square it off the row height, the portal's own button styling decides that
 		const squareReset = () => {
 			const w = reset.offsetHeight + 'px';
@@ -947,7 +1114,7 @@
 	// ---------------- fullscreen hud ----------------
 	// the verdict column is not on screen in fullscreen, so without this the only
 	// way to answer is to drop out of the video and back in for every clip
-	const QLABEL = { aimassist: 'aim assist', wallhack: 'wall hack', autobhop: 'auto bhop', bot: 'bot' };
+	const QLABEL = { aimassist: 'aim assist', wallhack: 'wall hack', autobhop: 'auto bhop', bot: 'bot', cheating: 'cheating' };
 	const VORDER = ['positive', 'skip', 'negative'];
 
 	function buildHud() {
@@ -955,28 +1122,38 @@
 		if (!host) return;
 		const hud = document.createElement('div');
 		hud.id = 'vne-hud';
+		host.appendChild(hud);
+		ui.hud = hud;
+		fillHud();
+		player.on('fullscreenchange', renderHud);
+	}
+
+	// rebuilt rather than patched, because the question list comes from the page
+	// and a swapped-in task can ask a different set
+	function fillHud() {
+		const hud = ui.hud;
+		if (!hud) return;
+		hud.dataset.qs = QUESTIONS.join(',');
 		hud.innerHTML = QUESTIONS.map((q, i) => `
 			<div class="vne-hud-row" data-q="${q}">
-				<span class="vne-hud-q">${i + 1} ${QLABEL[q]}</span>
+				<span class="vne-hud-q">${i + 1} ${QLABEL[q] || q}</span>
 				${VORDER.map(v => `<button class="vne-hud-b" data-v="${v}" style="--c:${VCOLOR[v]}">${VTEXT[v]}</button>`).join('')}
 			</div>`).join('')
 			+ `<div class="vne-hud-actions">
 				<button class="vne-btn" id="vne-hud-back" title="backspace">back</button>
 				<button class="vne-btn" id="vne-hud-go" title="enter">proceed</button>
 			</div>`;
-		host.appendChild(hud);
-		ui.hud = hud;
 
 		for (const b of hud.querySelectorAll('.vne-hud-b')) {
 			b.onclick = () => {
-				if (inConfirm()) return; // the radios are gone, nothing to set
+				// on a clip the confirm step has taken the radios away, so there is
+				// nothing to set; on a match setVerdict backs out of confirm first
 				setVerdict(b.closest('.vne-hud-row').dataset.q, b.dataset.v);
 				renderHud();
 			};
 		}
 		$('#vne-hud-go').onclick = proceed;
 		$('#vne-hud-back').onclick = back;
-		player.on('fullscreenchange', renderHud);
 		renderHud();
 	}
 
@@ -990,21 +1167,42 @@
 		hud.classList.toggle('vne-hud-locked', confirm);
 		for (const rowEl of hud.querySelectorAll('.vne-hud-row')) {
 			const q = rowEl.dataset.q;
-			const cur = confirm
+			// the clip confirm step takes the radios away, so the answers had to be
+			// captured on the way in. a match leaves them in place, just disabled,
+			// so there they can simply be read.
+			const live = !!document.querySelector(`input[name="${q}"]`);
+			const cur = (confirm && !live)
 				? (confirmedChoices ? confirmedChoices[QUESTIONS.indexOf(q)] : 'skip')
 				: getVerdict(q);
 			for (const b of rowEl.querySelectorAll('.vne-hud-b')) {
 				b.classList.toggle('vne-on', b.dataset.v === cur);
 			}
 		}
-		$('#vne-hud-go').textContent = confirm ? 'confirm' : 'proceed';
+		// labelling a match has no proceed step: picking the verdict is the step
+		const go = $('#vne-hud-go');
+		go.textContent = confirm ? 'confirm' : 'proceed';
+		go.style.display = (!confirm && isMatch()) ? 'none' : '';
 		$('#vne-hud-back').style.display = confirm ? '' : 'none';
 	}
 
 	function inConfirm() { return !!S('backBtn'); }
 	function proceed() {
 		if (advancing) return;
-		S('submitBtn')?.click(); // hookGuard captures the answers off this click
+		const btn = S('submitBtn');
+		if (!btn) return; // labelling a match: choosing the verdict is the step, there is no proceed
+		// confirm fills in before it will accept a click, so enter during that
+		// animation waits for it rather than doing nothing. the portal's own
+		// animationend handler enables the button, so ours has to run after it.
+		if (btn.disabled) {
+			if (!btn.classList.contains('arming') || btn.dataset.vneArm) return;
+			btn.dataset.vneArm = '1';
+			btn.addEventListener('animationend', () => {
+				delete btn.dataset.vneArm;
+				if (!btn.disabled && !advancing) { btn.click(); renderHud(); }
+			}, { once: true });
+			return;
+		}
+		btn.click(); // hookGuard captures the answers off this click
 		renderHud();
 	}
 	function back() {
@@ -1226,8 +1424,8 @@
 			const sum = labelSummary(h.labels);
 			const ago = Math.round((Date.now() - h.ts) / 3600000);
 			const canApply = (h.labels || []).some(l => /^(guilty|innocent|skip)_/.test(l));
-			const cov = h.eventWatched === false ? ' <span class="vne-unseen" title="the flagged moment was never played on that pass">event unseen</span>' : '';
-			return `<div class="vne-hrow${canApply ? ' vne-apply' : ''}" data-i="${i}"${canApply ? ' title="click to fill in this verdict"' : ''}><span class="vne-hlabels ${sum.cls}">${esc(sum.txt)}</span><span>${fmt(h.start)} → ${fmt(h.end)}</span><span>${ago < 1 ? '<1h' : ago + 'h'} ago · #${esc(h.task)}${h.by ? ` · <span class="vne-by">${esc(h.by)}</span>` : ''}${cov}</span></div>`;
+			const cov = (h.eventWatched === false && h.type !== 'match') ? ' <span class="vne-unseen" title="the flagged moment was never played on that pass">event unseen</span>' : '';
+			return `<div class="vne-hrow${canApply ? ' vne-apply' : ''}" data-i="${i}"${canApply ? ' title="click to fill in this verdict"' : ''}><span class="vne-hlabels ${sum.cls}">${esc(sum.txt)}</span><span>${h.type === 'match' ? (h.mark == null ? 'full match' : 'marked ' + fmt(h.mark)) : fmt(h.start) + ' → ' + fmt(h.end)}</span><span>${ago < 1 ? '<1h' : ago + 'h'} ago · #${esc(h.task)}${h.by ? ` · <span class="vne-by">${esc(h.by)}</span>` : ''}${cov}</span></div>`;
 		};
 
 		let html = '';
@@ -1291,9 +1489,10 @@
 		$('#vne-arch-json').onclick = () => dl('vacnet-history.json', JSON.stringify(history(), null, 1), 'application/json');
 		$('#vne-arch-csv').onclick = () => {
 			const esc = v => { v = String(v ?? ''); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
-			const head = 'ts,task,vod,start,end,event,verdict,labels,match,view,vodUrl';
+			const head = 'ts,task,type,vod,start,end,event,mark,tick,verdict,labels,match,view,vodUrl';
 			const rows = history().map(h => [
-				new Date(h.ts).toISOString(), h.task, h.vod, h.start, h.end, h.event,
+				new Date(h.ts).toISOString(), h.task, h.type || 'clip', h.vod, h.start, h.end,
+				h.event == null ? '' : h.event, h.mark == null ? '' : h.mark, h.tick == null ? '' : h.tick,
 				labelSummary(h.labels).txt, (h.labels || []).join('|'), h.match || '', h.view || '', h.vodUrl || '',
 			].map(esc).join(','));
 			dl('vacnet-history.csv', [head, ...rows].join('\n'), 'text/csv');
@@ -1340,7 +1539,8 @@
 				<td>${when(h.ts)}</td>
 				<td>${view ? `<a href="${esc(view)}" target="_blank" rel="noreferrer noopener">#${esc(h.task)}</a>` : '#' + esc(h.task || '?')}</td>
 				<td class="vne-mono">${esc(h.vod)}</td>
-				<td>${fmt(h.start)} → ${fmt(h.end)}</td>
+				<td>${h.type === 'match' ? 'full match' : fmt(h.start) + ' → ' + fmt(h.end)}</td>
+				<td>${h.mark == null ? '' : fmt(h.mark)}</td>
 				<td>${labelDetail(h.labels)}</td>
 				<td class="vne-by">${esc(h.by)}</td>
 				<td>${h.match ? `<span class="vne-copy vne-mono" data-copy="${esc(h.match)}" title="click to copy">${esc(h.match)}</span>` : ''}</td>
@@ -1348,7 +1548,7 @@
 			</tr>`;
 		}).join('');
 		$('#vne-arch-body').innerHTML = list.length
-			? `<table><tr><th>when</th><th>task</th><th>vod</th><th>clip</th><th>verdict</th><th>by</th><th>match</th><th>links</th></tr>${rows}</table>` +
+			? `<table><tr><th>when</th><th>task</th><th>vod</th><th>span</th><th>mark</th><th>verdict</th><th>by</th><th>match</th><th>links</th></tr>${rows}</table>` +
 				(list.length > CAP ? `<p>showing latest ${CAP} of ${list.length}, filter or export for the rest</p>` : '')
 			: '<p>nothing yet</p>';
 		for (const el of $$('#vne-arch .vne-copy')) {
@@ -1368,6 +1568,27 @@
 		const km = document.createElement('div');
 		km.id = 'vne-keymap';
 		km.setAttribute('aria-label', 'keyboard shortcuts');
+		document.body.appendChild(km);
+		setupDialog(km, null);
+		fillKeymap();
+	}
+	// the verdict half depends on the questions the task actually asks
+	function fillKeymap() {
+		const km = $('#vne-keymap');
+		if (!km) return;
+		const verdicts = isMatch()
+? `<b>verdict</b> (1 cheating)
+1          toggle No / Unsure
+shift+1    Yes
+z No  q h r Yes  x clear
+enter      confirm
+backspace  cancel`
+: `<b>verdicts</b> (${QUESTIONS.map((q, i) => (i + 1) + ' ' + (Q_SHORT[q] || q)).join(', ')})
+1-${QUESTIONS.length}        toggle No / Unsure
+shift+1-${QUESTIONS.length}  Yes
+z LEGIT  q AIM  h WH  r RAGE  x reset
+enter      proceed / confirm
+backspace  back`;
 		km.innerHTML =
 `<b>player</b>
 space      tap play/pause, hold 2x
@@ -1375,27 +1596,20 @@ k          play/pause     m  mute
 ← →        ±${CFG.seekSmall}s            j l  ±${CFG.seekBig}s
 , .        frame step (pauses)
 - =        rate down/up   f  fullscreen
-c          clip start     v  event
-b          slow-mo event  e  run-up (shift+e further)
-g          clip loop      d  open vod
+c          ${isMatch() ? 'match start  ' : 'clip start   '}  ${hasEvent() ? 'v  event' : ''}
+${hasEvent() ? 'b          slow-mo event  ' : '           '}e  run-up (shift+e further)
+g          ${isMatch() ? 'match' : 'clip'} loop     d  open vod
 a          history        esc  close overlays
 
-<b>verdicts</b> (1 aim, 2 wh, 3 bhop, 4 bot)
-1-4        toggle No / Unsure
-shift+1-4  Yes
-z LEGIT  q AIM  h WH  r RAGE  x reset
-enter      proceed / confirm
-backspace  back
+${verdicts}
 ?          this help`;
-		document.body.appendChild(km);
-		setupDialog(km, null);
 	}
 
 	// ---------------- render ----------------
 	function renderTick() {
 		if (!vid) return;
 		const t = vid.currentTime;
-		if (!vid.paused) coverage.mark(t);
+		if (!vid.paused && !vid.seeking) coverage.mark(t);
 		ui.play.textContent = vid.paused ? '▶' : '⏸';
 		renderRateSelect();
 		renderHud();
@@ -1404,15 +1618,20 @@ backspace  back
 			const frac = clamp((t - clip.start) / len, 0, 1);
 			ui.clipFill.style.width = (frac * 100) + '%';
 			ui.clipHead.style.left = `calc(${frac * 100}% - 1px)`;
-			ui.clipEvent.style.left = (clamp((clip.event - clip.start) / len, 0, 1) * 100) + '%';
+			// a match has no flagged moment, so there is no tick to place and
+			// nothing for the readout to call unseen
+			const ev = hasEvent();
+			ui.clipEvent.style.display = ev ? '' : 'none';
+			if (ev) ui.clipEvent.style.left = (clamp((clip.event - clip.start) / len, 0, 1) * 100) + '%';
 			const inClip = t >= clip.start - 0.05 && t <= clip.end + 0.001;
 			const watched = Math.round(coverage.fraction() * 100);
-			const evSeen = coverage.watchedAt(clip.event);
+			const evSeen = ev ? coverage.watchedAt(clip.event) : true;
 			if (evSeen !== announcedEventSeen) {
 				announcedEventSeen = evSeen;
-				if (evSeen) announce('flagged moment watched');
+				if (evSeen && ev) announce('flagged moment watched');
 			}
-			ui.time.innerHTML = `${fmt(t)} / ${fmt(vid.duration)} · clip <b>${inClip ? fmt(clamp(t - clip.start, 0, len)) : '-'}</b> / ${fmt(len)}`
+			const span = isMatch() ? 'match' : 'clip';
+			ui.time.innerHTML = `${fmt(t)} / ${fmt(vid.duration)} · ${span} <b>${inClip ? fmt(clamp(t - clip.start, 0, len)) : '-'}</b> / ${fmt(len)}`
 				+ ` · watched <b class="${evSeen ? '' : 'vne-unseen'}">${watched}%</b>${evSeen ? '' : ' <span class="vne-unseen" title="you have not played through the flagged moment">event unseen</span>'}`;
 			if (ui.outclip) ui.outclip.classList.toggle('vne-show', !inClip && !clipLock);
 			if (clipLock) {
@@ -1456,7 +1675,7 @@ backspace  back
 	// replay the flagged moment slowly. the lead-in matters: dropping in exactly
 	// on the event means the frames that explain it have already gone past
 	function slowmoEvent() {
-		if (!clip.ok) return;
+		if (!hasEvent()) return;
 		seekTo(Math.max(0, clip.event - CFG.slowmoLead));
 		setRate(CFG.slowmoRate);
 		slowmoActive = true; // after setRate, which hands ownership to its caller
@@ -1490,16 +1709,47 @@ backspace  back
 	}
 
 	// ---------------- verdict actions ----------------
+	// on a clip, ticking a radio is just a radio. on a match the portal listens
+	// for the change and treats it as the decision: it pauses, records the moment
+	// as a tick and goes to the confirm step. so the event has to be dispatched,
+	// or a keyboard verdict would set the dot and nothing else.
 	function setVerdict(q, val) {
 		const el = document.getElementById(q + '_' + val);
-		if (el) el.checked = true;
+		if (!el || el.checked) return;
+		// the radios are disabled during confirm; changing your mind there means
+		// backing out first, which is what clicking Back did before
+		if (el.disabled) {
+			if (!inConfirm()) return;
+			back();
+			const again = document.getElementById(q + '_' + val);
+			if (!again || again.disabled) return;
+			again.checked = true;
+			again.dispatchEvent(new Event('change', { bubbles: true }));
+			return;
+		}
+		el.checked = true;
+		el.dispatchEvent(new Event('change', { bubbles: true }));
+	}
+	// clearing without choosing. a match has no "no answer yet" radio, so it is an
+	// uncheck rather than a value, and it has to leave the confirm step too.
+	function clearVerdicts() {
+		if (isMatch()) {
+			if (inConfirm()) back();
+			for (const i of $$('.verdictbutton input')) i.checked = false;
+			return;
+		}
+		QUESTIONS.forEach(q => setVerdict(q, 'skip'));
 	}
 	function getVerdict(q) {
 		return document.querySelector(`input[name="${q}"]:checked`)?.value || 'skip';
 	}
+	// presets are written for the four clip questions. a match asks one question,
+	// so they collapse onto it: LEGIT is the clean call, the three cheat presets
+	// are the guilty one.
 	function applyPreset(name) {
 		const p = PRESETS[name];
 		if (!p) return;
+		if (isMatch()) return void setVerdict(QUESTIONS[0], name === 'LEGIT' ? 'negative' : 'positive');
 		QUESTIONS.forEach((q, i) => setVerdict(q, p[i]));
 	}
 	// rename verdict buttons to Yes / Unsure / No, portal regenerates them so observe + reapply
@@ -1596,7 +1846,7 @@ backspace  back
 				case 'f': case 'F': toggleFullscreen(); break;
 				case 'm': case 'M': player.muted(!player.muted()); break;
 				case 'c': case 'C': endSlowmo(); seekTo(clip.start); break;
-				case 'v': case 'V': endSlowmo(); seekTo(clip.event - 2); break;
+				case 'v': case 'V': if (hasEvent()) { endSlowmo(); seekTo(clip.event - 2); } break;
 				case 'b': case 'B': slowmoEvent(); break;
 				case 'e': case 'E': seekContext(e.shiftKey ? CFG.contextFar : CFG.contextNear); break;
 				case 'g': case 'G': toggleLoop(); break;
@@ -1618,7 +1868,7 @@ backspace  back
 				case 'q': case 'Q': applyPreset('AIM'); break;
 				case 'h': case 'H': applyPreset('WH'); break;
 				case 'r': case 'R': applyPreset('RAGE'); break;
-				case 'x': case 'X': QUESTIONS.forEach(q => setVerdict(q, 'skip')); break;
+				case 'x': case 'X': clearVerdicts(); break;
 				case 'Enter': {
 					if (a && a.tagName === 'BUTTON') a.blur();
 					proceed();
@@ -1688,9 +1938,15 @@ backspace  back
 			vod: id(v.vod, /^[0-9A-Za-z_-]{0,90}$/, 90),
 			vodUrl: safeUrl(v.vodUrl), view: safeUrl(v.view),
 			match: id(v.match, /^[0-9A-Za-z_-]{0,40}$/, 40),
-			start: num(v.start), end: num(v.end), event: num(v.event),
+			start: num(v.start), end: num(v.end),
+			// null is a value here, not a missing field: a match has no flagged
+			// moment, and coercing that to zero would put a tick at the start
+			event: v.event === null || v.event === undefined ? null : num(v.event),
 			labels,
-			coverage: num(v.coverage), eventWatched: v.eventWatched === true,
+			type: v.type === 'match' ? 'match' : 'clip',
+			tick: id(v.tick, /^-?\d+(\.\d+)?$/, 24) || null,
+			mark: v.mark === null || v.mark === undefined ? null : num(v.mark),
+			coverage: num(v.coverage), eventWatched: typeof v.eventWatched === 'boolean' ? v.eventWatched : null,
 			ts: num(v.ts) || Date.now(),
 		};
 	}
@@ -1749,7 +2005,7 @@ backspace  back
 		const g = ls.filter(l => l.startsWith('guilty')).map(l => l.slice(7));
 		return g.length ? { cls: 'vne-guilty', txt: g.join('+') } : { cls: '', txt: 'mixed' };
 	}
-	const Q_SHORT = { aimassist: 'aim', wallhack: 'wh', autobhop: 'bhop', bot: 'bot' };
+	const Q_SHORT = { aimassist: 'aim', wallhack: 'wh', autobhop: 'bhop', bot: 'bot', cheating: 'cheat' };
 	function labelDetail(labels) {
 		const ls = labelList(labels);
 		if (!ls.length) return '?';
@@ -1763,14 +2019,26 @@ backspace  back
 			return `<span class="vne-skip">${q} ?</span>`;
 		}).join('<span class="vne-skip"> · </span>');
 	}
+	// the tick submitted with a match verdict counts from a point in the replay,
+	// so it reads back as a time: the second of the match the call was made at
+	function tickToTime(t) {
+		const n = Number(t);
+		if (!tickConst || !isFinite(n)) return null;
+		return (n - tickConst.base) / tickConst.tps + tickConst.event;
+	}
 	function recordHistory() {
+		// read at submit time, not before: cancelling a match verdict leaves the
+		// old label input behind, and only the submitting paths rewrite it
 		const labels = $$('#submitverdictform input[name="verdict_labels[]"]').map(i => i.value);
+		const tick = S('tickInput')?.value || '';
 		const h = history();
+		const ev = hasEvent();
 		h.push({
 			task: task.id, key: clipKey(), vod: vodId(), vodUrl: vid?.currentSrc || '',
 			view: task.viewUrl || '', match: (task.matchId && task.matchId !== 'none') ? task.matchId : '',
-			start: clip.start, end: clip.end, event: clip.event, labels,
-			coverage: coverage.fraction(), eventWatched: coverage.watchedAt(clip.event), ts: Date.now(),
+			start: clip.start, end: clip.end, event: ev ? clip.event : null, labels,
+			type: taskType, tick: tick || null, mark: tick ? tickToTime(tick) : null,
+			coverage: coverage.fraction(), eventWatched: ev ? coverage.watchedAt(clip.event) : null, ts: Date.now(),
 		});
 		if (h.length > CFG.historyMax) h.splice(0, h.length - CFG.historyMax);
 		lsSet(LS_HISTORY, h);
@@ -1833,7 +2101,23 @@ backspace  back
 			if (!c || !c.vodUrl) return null;
 			if (!t.id || t.id === currentTaskId) return null;
 			if (!S('form', doc)) return null;
-			return { doc, clip: c, task: t };
+			// the two kinds of task differ in markup, keys, panels and locks, and
+			// swapping one in over the other would need half the ui rebuilt. a real
+			// navigation does that correctly, so hand it over.
+			const type = taskTypeOf(doc);
+			if (type !== taskType) {
+				console.warn('[vne] next task is a different type, loading it normally');
+				return null;
+			}
+			// a match stamps the verdict with a tick counted from constants baked
+			// into its own page. without the new ones the next verdict would be
+			// measured from this task, so refuse rather than submit a wrong moment.
+			const tc = type === 'match' ? parseTickFrom(doc) : null;
+			if (type === 'match' && !tc) {
+				console.warn('[vne] next match has no tick constants, loading it normally');
+				return null;
+			}
+			return { doc, clip: c, task: t, type, tick: tc, questions: questionsFrom(doc) };
 		});
 	}
 
@@ -1859,6 +2143,8 @@ backspace  back
 	function applyNext(next) {
 		clip = next.clip;
 		task = next.task;
+		taskType = next.type;
+		QUESTIONS = next.questions;
 		coverage = makeCoverage(clip.start, clip.end);
 		coverageWarned = false;
 		announcedEventSeen = false;
@@ -1869,6 +2155,23 @@ backspace  back
 		if (ti) ti.value = task.id;
 		for (const i of $$('#submitverdictform input[name="verdict_labels[]"]')) i.remove();
 
+		// a match reads the verdict moment off constants from the page it came
+		// with. the page is not reloading, so the function that uses them is
+		// rebound here; the portal's own handler looks the name up when it fires.
+		if (next.tick) {
+			tickConst = next.tick;
+			const tc = next.tick;
+			window.GetVideoTick = () => tc.base + (player.currentTime() - tc.event) * tc.tps;
+		}
+		// everything the previous match left on the player: the frozen frontier,
+		// the mark, and the tick field behind it
+		if (isMatch()) {
+			if (typeof window.SetWatchedProgressFrozen === 'function') { try { window.SetWatchedProgressFrozen(false); } catch (e) {} }
+			if (typeof window.SetCheatingMarker === 'function') { try { window.SetCheatingMarker(null); } catch (e) {} }
+			const tick = S('tickInput');
+			if (tick) tick.value = '';
+		}
+
 		const det = S('details'), nextDet = S('details', next.doc);
 		if (det && nextDet) det.innerHTML = nextDet.innerHTML;
 		const cnt = S('clipCount'), nextCnt = S('clipCount', next.doc);
@@ -1878,12 +2181,17 @@ backspace  back
 		// without a page load are the previous clip's. wipe them, or every clip
 		// would arrive carrying the last verdict submitted.
 		if (typeof window.SetModeLabeling === 'function') window.SetModeLabeling();
-		QUESTIONS.forEach(q => setVerdict(q, 'skip'));
+		clearVerdicts();
+		// SetModeLabeling puts the page's own availability rule back in charge
+		unlockMatch();
 
 		updateTaskInfo();
 		renderHistoryPanel();
 		relabelVerdicts();
+		if (ui.hud && ui.hud.dataset.qs !== QUESTIONS.join(',')) fillHud();
+		fillKeymap();
 		if (ui.loop) ui.loop.classList.remove('vne-on');
+		if (ui.clipLabel) ui.clipLabel.textContent = isMatch() ? 'MATCH' : 'CLIP';
 
 		const token = ++advanceToken;
 		const current = () => token === advanceToken;
@@ -1934,9 +2242,17 @@ backspace  back
 
 	// SubmitLabels leaves the pill up and relies on the reload to clear it.
 	// advancing in place never reloads, so it has to be cleared here.
+	// the redesign replaced the pill with a hint line in the button row, which is
+	// a text node with its own classes rather than a box of paragraphs.
 	function setStatus(text) {
 		const box = S('status');
 		if (!box) return;
+		if (box.classList.contains('submithint')) {
+			box.classList.remove('fade');
+			box.textContent = text === null ? '' : text;
+			box.classList.toggle('success', text !== null);
+			return;
+		}
 		box.replaceChildren();
 		if (text === null) return void box.classList.remove('show');
 		const line = document.createElement('p');
@@ -1952,7 +2268,7 @@ backspace  back
 
 	// ---------------- coverage guard ----------------
 	function eventUnwatched() {
-		if (!CFG.coverageGuard || coverageWarned || !clip.ok) return false;
+		if (!CFG.coverageGuard || coverageWarned || !hasEvent()) return false;
 		if (!inConfirm()) return false; // only worth asking at the last step
 		if (coverage.watchedAt(clip.event)) return false;
 		const choices = confirmedChoices || QUESTIONS.map(getVerdict);
